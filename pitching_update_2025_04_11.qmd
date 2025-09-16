@@ -1,0 +1,2066 @@
+---
+title: "Marlins Pitching Report"
+author:
+  - name: Scot Morrison
+    affiliation: Marlins Teamco LLC
+    email: smorrison@marlins.com
+date: "`r format(Sys.time(), '%d %B, %Y')`"
+# Configuration for output formats and styling
+highlight-style: pygments
+format:
+  html: 
+    fig-cap-location: top
+    table-cap-location: top
+    code-fold: true
+    html-math-method: katex
+    df-print: kable
+    self-contained: true
+    embed-resources: true
+    self-contained-math: true
+  pdf:
+    df-print: kable
+    toc: true
+    geometry: 
+      - top=30mm
+      - left=10mm
+      - right=10mm
+    fig_width: 7
+    fig_height: 4
+    fig_crop: false
+    fig_caption: true
+    keep_tex: true
+editor: 
+  markdown: 
+    wrap: sentence
+knitr:
+  opts_chunk:
+    echo: false      # Don't show code chunks by default
+    warning: false   # Don't show warnings
+    message: false   # Don't show messages
+    wrap: sentence   # Wrap text at sentence boundaries
+---
+## Updated 4/10/2025 to clean functions and align with hitting - maintaining density per conversation with Bill
+
+```{r}
+
+
+# A step-by-step analysis of baseball pitching metrics with reorganized categories
+
+# ----- 1. Load Required Packages -----
+#------------------------------------------------------------------------------
+# 1. Package Management
+#------------------------------------------------------------------------------
+# List of required packages - add new packages here
+required_packages <- c("ggridges", "DBI", "odbc", "dplyr", "tidyverse", "janitor", "ggplot2", "patchwork", "ggtext", "scales", "tidyr", "lubridate", "gridExtra", "ggdist", "stringr")
+
+# Function to check and install missing packages
+install_if_missing <- function(packages) {
+  new_packages <- packages[!(packages %in% installed.packages()[,"Package"])]
+  if(length(new_packages)) {
+    message("Installing missing packages: ", paste(new_packages, collapse = ", "))
+    install.packages(new_packages)
+  }
+}
+
+# Install and load all required packages
+install_if_missing(required_packages)
+invisible(lapply(required_packages, library, character.only = TRUE))
+
+# Load packages
+
+
+
+# Miami Marlins colors (colorblind-friendly)
+marlins_blue <- "#00A3E0"       # Miami Blue
+marlins_black <- "#000000"      # Midnight Black
+marlins_red <- "#EF3340"        # Caliente Red
+marlins_gray <- "#4D4D4D"       # Slate Gray
+marlins_light_blue <- "#B8E4F9" # Light blue (derived from Miami Blue)
+
+
+
+#------------------------------------------------------------------------------
+# 5. Project Setup and Date Back Selection
+#------------------------------------------------------------------------------
+
+
+# ----- 2. Connect to Database and Load Data -----
+cat("Connecting to database...\n")
+con <- odbc::dbConnect(odbc::odbc(), "Aquarium")
+
+# Test connection
+test_result <- DBI::dbGetQuery(con, "SELECT 1")
+cat("Connection test:", ifelse(test_result == 1, "Successful", "Failed"), "\n")
+
+# Query data (all baseball metric data)
+query <- "SELECT * FROM [Scratch].[arn].[ibp_kinatrax_pitch_metric_data]"
+raw_data <- DBI::dbGetQuery(con, query)
+
+# save raw data as csv 
+#write.csv(raw_data, "raw_data.csv")
+
+# Close connection
+DBI::dbDisconnect(con)
+cat("Database connection closed\n")
+
+
+# Clean column names for easier use
+raw_data_clean <- raw_data %>% clean_names() 
+
+# Simple function to standardize player names
+standardize_player_names <- function(df, name_column) {
+  # Case-insensitive pattern matching with (?i)
+  df[[name_column]] <- str_replace(df[[name_column]], 
+                                  "(?:_|\\*)(?i)(home|away|alt\\d)\\.300fps$", "")
+  return(df)
+}
+
+raw_data_clean <- standardize_player_names(raw_data_clean, "player_name")
+
+
+
+cat("Data loaded:", nrow(raw_data_clean), "rows\n")
+
+# save to desktop
+#write.csv(raw_data_clean, "pitcher_raw_data_clean_2025_03_20.csv")
+
+# ----- Add Data Validation and Filtering Section for Pitch Velocity -----
+# Define global max threshold for pitch velocity
+global_pitch_velocity_max <- 105  # mph
+
+# First apply global filtering to remove blatantly unrealistic values
+raw_data_clean <- raw_data_clean %>%
+  filter(pitch_velocity <= global_pitch_velocity_max | is.na(pitch_velocity))
+
+# Calculate historical max pitch velocity per player for all dates before filter_date
+historical_max_pitch_velo <- raw_data_clean %>%
+  group_by(player_name) %>%
+  summarize(
+    hist_max_pitch_velo = max(pitch_velocity, na.rm = TRUE),
+    .groups = "drop"
+  ) %>%
+  # Replace any Inf values (from empty groups) with NA
+  mutate(hist_max_pitch_velo = ifelse(is.infinite(hist_max_pitch_velo), NA, hist_max_pitch_velo))
+
+# Identify rows exceeding historical max by 10% in the current session
+flagged_pitch_velo_rows <- raw_data_clean %>%
+  left_join(historical_max_pitch_velo, by = "player_name") %>%
+  filter(
+    !is.na(pitch_velocity) & 
+    !is.na(hist_max_pitch_velo) & 
+    pitch_velocity > hist_max_pitch_velo * 1.1
+  ) %>%
+  select(
+    player_name, date, pitch_velocity, hist_max_pitch_velo
+  ) %>%
+  mutate(
+    pitch_velo_pct_increase = (pitch_velocity / hist_max_pitch_velo - 1) * 100
+  ) %>%
+  rename(
+    "Pitch Velocity" = pitch_velocity,
+    "Historical Max Pitch Velocity" = hist_max_pitch_velo,
+    "Pitch Velocity % Increase" = pitch_velo_pct_increase
+  )
+
+# Export the flagged rows before removing them
+if (nrow(flagged_pitch_velo_rows) > 0) {
+  # Create output filename with current date
+  output_filename <- paste0(
+    "marlins_pitching_flagged_velocity_",
+    format(Sys.Date(), "%Y%m%d"),
+    ".txt"
+  )
+  
+  write.table(
+    flagged_pitch_velo_rows, 
+    file = output_filename, 
+    sep = "\t", 
+    row.names = FALSE, 
+    quote = TRUE
+  )
+  
+  cat("Flagged pitch velocity rows exported to:", output_filename, "\n")
+
+  # First, make sure to remove any lingering grouping with ungroup()
+  rows_to_remove <- raw_data_clean %>%
+    left_join(historical_max_pitch_velo, by = "player_name") %>%
+    filter(
+      !is.na(pitch_velocity) & 
+      !is.na(hist_max_pitch_velo) & 
+      pitch_velocity > hist_max_pitch_velo * 1.1
+    ) %>%
+    ungroup() %>%  # Add this line to remove any grouping
+    mutate(row_id = row_number())  # Use row_number() instead of 1:n()
+  
+  # Now filter out these rows from the main dataset
+  # We need to be careful with the join conditions to exactly match the rows
+  raw_data_clean <- raw_data_clean %>%
+    anti_join(
+      rows_to_remove,
+      by = c("player_name", "date", "pitch_velocity")
+    )
+  
+  cat("Removed flagged pitch velocity rows from the main dataset\n")
+} else {
+  cat("No rows were flagged for exceeding historical maximum pitch velocity by more than 10%\n")
+}
+ 
+
+# ----- 3. Define Strike Zone Parameters -----
+zone <- list(
+  side_min = -0.71,    # ~8.5 inches left of center
+  side_max = 0.71,     # ~8.5 inches right of center
+  height_min = 1.5,    # Approximate knee height
+  height_max = 3.5     # Approximate mid-chest height
+)
+
+# ----- 4. Process All Data -----
+all_processed <- raw_data_clean %>% 
+  select(
+    # Identification and date
+    date,
+    player_name,
+    import_type,
+    team_name,
+    location_code,
+    pitcher_handedness,
+    pitch_type,
+    home_team,
+    away_team,
+    
+    # Elbow Metrics
+    meev, 
+    elb_flex_mer, 
+    elb_flex_fc, 
+    
+    
+    # Shoulder Metrics
+    msrv, 
+    sho_horz_ab_ad_fc, 
+    sho_ab_ad_fc, 
+    sho_ab_ad_mer, 
+    sho_ab_ad_br,
+    sho_rot_mer,
+    max_sho_horz_ab_ad,
+    
+    # Torso Metrics
+    mtrv, 
+    trunk_rotation_fc, 
+    max_hip_sho_sep, 
+    hip_sho_sep_fc,
+    
+    # Leg & Pelvis Metrics
+    mprv, 
+    pelvis_rotation_fc, 
+    lead_knee_ang_vel_max, 
+    lead_knee_flex_fc, 
+    lead_knee_flex_br,
+    
+    # General Pitch Metrics
+    max_com_ap_vel, 
+    stride_length_percent, 
+    step_width_ft_strike_in, 
+    pitch_velocity,
+    arm_slot_updated,
+    
+    # Pitch breaks and location
+    vert_break,
+    horz_break,
+    induced_vert_break,
+    plate_location_height,
+    plate_location_side,
+    
+    # Result data
+    play_result,
+    pitch_call,
+    batter_handedness
+  ) %>%
+  mutate(
+    # For reference, compute the original in_zone indicator (without buffer)
+    in_zone_orig = plate_location_side >= zone$side_min &
+                  plate_location_side <= zone$side_max &
+                  plate_location_height >= zone$height_min &
+                  plate_location_height <= zone$height_max
+  )
+
+
+
+# ----- Adjust reference frame and metrics  -----
+
+# Define specific buffers for width and height (in feet)
+buffer_side <- 1/12  # 1 inch in feet
+buffer_height <- 0.33  # 4 inches in feet
+
+all_processed <- all_processed %>%
+  mutate(
+    # Convert max_com_ap_vel from in/s to m/s (1 inch = 0.0254 meters)
+    max_com_ap_vel = max_com_ap_vel * 0.0254,
+
+    # Adjust rotation reference frames to make facing batter = 90 degrees
+    pelvis_rotation_fc = pelvis_rotation_fc + 90,
+    trunk_rotation_fc = trunk_rotation_fc + 90
+  ) %>%
+  mutate(
+    # Define if a pitch is inside the zone with the specified buffers
+    inside = (plate_location_side >= (zone$side_min - buffer_side)) &
+             (plate_location_side <= (zone$side_max + buffer_side)) &
+             (plate_location_height >= (zone$height_min - buffer_height)) &
+             (plate_location_height <= (zone$height_max + buffer_height)),
+
+    # Calculate margins from the ideal zone boundaries
+    margin_side_left  = plate_location_side - zone$side_min,
+    margin_side_right = zone$side_max - plate_location_side,
+    margin_height_bot = plate_location_height - zone$height_min,
+    margin_height_top = zone$height_max - plate_location_height,
+
+    # For pitches inside, margin is the minimum distance to any boundary
+    margin_inside = pmin(margin_side_left, margin_side_right, margin_height_bot, margin_height_top),
+    # For pitches outside, margin is the absolute distance from the nearest boundary
+    margin_outside = pmin(
+      if_else(plate_location_side < zone$side_min, abs(plate_location_side - zone$side_min),
+             if_else(plate_location_side > zone$side_max, abs(plate_location_side - zone$side_max), Inf)),
+      if_else(plate_location_height < zone$height_min, abs(plate_location_height - zone$height_min),
+             if_else(plate_location_height > zone$height_max, abs(plate_location_height - zone$height_max), Inf))
+    ),
+
+    # Unified margin: positive if inside, negative if outside
+    margin = if_else(inside, margin_inside, -margin_outside),
+
+    # Dynamic Weighting with adjusted thresholds:
+    # Use buffer_side for horizontal margins and buffer_height for vertical margins
+    weight_loc = case_when(
+      margin >= 0 ~ if_else(margin >= buffer_side, 1, 0.2 + 0.8 * (margin / buffer_side)),
+      margin < 0  ~ if_else(abs(margin) >= buffer_height, 1, 0.2 + 0.8 * (abs(margin) / buffer_height))
+    ),
+
+    # Weight for the call is the complement
+    weight_call = 1 - weight_loc,
+
+    # Location indicator based on the zone without additional buffer
+    loc_indicator = if_else(inside, 1, 0),
+
+    # Umpire call indicator: 1 if "C" (strike), 0 if "B" (ball), NA otherwise
+    call_indicator = if_else(pitch_call == "C", 1,
+                             if_else(pitch_call == "B", 0, NA_real_)),
+
+    # For Statcast, bypass Bayesian weighting by using the tagged call directly.
+    # Otherwise, compute the weighted probability.
+    pitched_strike_prob = if_else(
+      import_type == "Statcast",
+      call_indicator,
+      if_else(!is.na(call_indicator),
+              weight_loc * loc_indicator + weight_call * call_indicator,
+              loc_indicator)
+    ),
+
+    # Final classification: For Statcast, use the tagged call; for others, apply the 0.5 threshold.
+    pitched_strike_combined = if_else(
+      import_type == "Statcast",
+      call_indicator,
+      if_else(pitched_strike_prob >= 0.5, 1, 0)
+    ),
+
+    # Store location-only and call-only versions
+    pitched_strike_loc = if_else(inside, 1, 0),
+    pitched_strike_call = call_indicator
+  ) %>%
+  # Overwrite the main in_zone indicator to use the Bayesian approach (if applicable)
+  mutate(in_zone = inside)
+
+
+
+
+# # Lets compare the three different types of pitch classification
+# # Create a table to compare the three classification methods
+# comparison_table <- all_processed %>%
+#   select(player_name, loc_indicator, call_indicator, pitched_strike_combined) %>%
+#   group_by(player_name) %>%
+#   summarize(
+#     loc_strike_rate = mean(loc_indicator, na.rm = TRUE),
+#     call_strike_rate = mean(call_indicator, na.rm = TRUE),
+#     combined_strike_rate = mean(pitched_strike_combined, na.rm = TRUE)
+#   )
+# 
+# # now lets visualize it 
+# 
+# # lets do a plot with one method on the Y (called) and the other on the x (each of the two methods) with a 45 deg fit 
+# 
+# # Create a scatter plot comparing the first twoi methods and then the next two 
+# 
+# # Create a comparison plot
+# ggplot(comparison_table, aes(x = loc_strike_rate, y = call_strike_rate)) +
+#   geom_point(color = marlins_blue) +
+#   geom_smooth(method = "lm", color = marlins_red, linetype = "dashed") +
+#   geom_abline(intercept = 0, slope = 1, color = marlins_black, linetype = "dotted") +
+#   scale_size_continuous(name = "Combined\nStrike Rate") +
+#   labs(
+#     x = "Location-Based\nStrike Rate",
+#     y = "Call-Based\nStrike Rate",
+#     title = "Comparison of Pitch Classification Methods",
+#     subtitle = "Location vs. Call Approach"
+#   ) +
+#   theme_minimal() +
+#   theme(
+#     legend.position = "bottom",
+#     plot.title = element_text(size = 14, face = "bold"),
+#     plot.subtitle = element_text(size = 12, face = "italic"),
+#     axis.title = element_text(size = 10),
+#     axis.text = element_text(size = 8),
+#     legend.title = element_text(size = 8),
+#     legend.text = element_text(size = 8)
+#   )
+# 
+# ggplot(comparison_table, aes(x = loc_strike_rate, y = combined_strike_rate)) +
+#   geom_point(color = marlins_blue) +
+#   geom_smooth(method = "lm", color = marlins_red, linetype = "dashed") +
+#   geom_abline(intercept = 0, slope = 1, color = marlins_black, linetype = "dotted") +
+#   scale_size_continuous(name = "Combined\nStrike Rate") +
+#   labs(
+#     x = "Location-Based\nStrike Rate",
+#     y = "Call-Based\nStrike Rate",
+#     title = "Comparison of Pitch Classification Methods",
+#     subtitle = "Location vs. Combined Bayesian Approach"
+#   ) +
+#   theme_minimal() +
+#   theme(
+#     legend.position = "bottom",
+#     plot.title = element_text(size = 14, face = "bold"),
+#     plot.subtitle = element_text(size = 12, face = "italic"),
+#     axis.title = element_text(size = 10),
+#     axis.text = element_text(size = 8),
+#     legend.title = element_text(size = 8),
+#     legend.text = element_text(size = 8)
+#   )
+
+
+
+# ----- 6.b Summarize by Player for Comparison -----
+player_summary <- all_processed %>%
+  group_by(player_name) %>%
+  summarize(
+    total_pitches = n(),
+    strike_rate_loc = mean(pitched_strike_loc, na.rm = TRUE),
+    strike_rate_call = mean(pitched_strike_call, na.rm = TRUE),
+    strike_rate_combined = mean(pitched_strike_combined, na.rm = TRUE)
+  )
+
+# ----- 5. Calculate Player-Level Metrics -----
+# Calculate daily player stats
+
+
+player_daily_stats <- all_processed %>%
+  # Remove rows with missing pitch velocity to ensure valid calculations.
+  filter(!is.na(pitch_velocity)) %>%
+  # Group by player and date to calculate metrics for each player's day.
+    group_by(player_name) %>%
+  filter(date == max(date)) %>%
+  group_by(player_name, date) %>%
+  mutate(
+    # Total pitches before filtering.
+    pitch_gross_total = n(),
+    # 90th percentile velocity for each player-date group.
+    pitch_velocity_95_per = 0.95 * max(pitch_velocity),
+    # Maximum pitch velocity before filtering.
+    max_pitch_velocity_unfiltered = max(pitch_velocity)
+  ) %>%
+  # Retain only the pitches with velocities at or above the 90%.
+  filter(pitch_velocity >= pitch_velocity_95_per) %>% 
+  # Summarize the metrics for each player-date group.
+  summarize(
+    # Keep the original calculated values from mutate.
+    pitch_gross_total = first(pitch_gross_total),
+    pitch_velocity_95_per = first(pitch_velocity_95_per),
+    max_pitch_velocity_unfiltered = first(max_pitch_velocity_unfiltered),
+    
+    # Calculate the in-zone and out-of-zone swing metrics.
+    pitches_in_zone = sum(in_zone == TRUE, na.rm = TRUE),
+    pitches_out_zone = sum(in_zone == FALSE, na.rm = TRUE),
+    total_pitches = n(),
+    
+    # Compute percentages (using max(1, …) to avoid division by zero).
+    pitches_in_zone_pct = 100 * max(1, pitches_in_zone) / total_pitches,
+    pitches_out_zone_pct = 100 * max(1, pitches_out_zone) / total_pitches,
+    
+    # Maximum pitch velocity after filtering.
+    max_pitch_velocity_filtered = max(pitch_velocity),
+    .groups = "drop"
+  ) %>%
+  # Arrange by player and date for clarity.
+  arrange(player_name, date)
+
+colnames(all_processed)
+
+player_season_stats <- all_processed %>%
+  # Remove rows with missing pitch velocity.
+  filter(!is.na(pitch_velocity)) %>%
+  # Group by player and date so each day's data is calculated separately.
+  group_by(player_name, date) %>%
+  mutate(
+    # Total pitches before filtering.
+    pitch_gross_total = n(),
+    # 90th percentile velocity for each player-date group.
+    pitch_velocity_95_per = 0.95 * max(pitch_velocity),
+    # Maximum pitch velocity before filtering.
+    max_pitch_velocity_unfiltered = max(pitch_velocity)
+  ) %>%
+  # Retain only the pitches with velocities at or above the 90%.
+  filter(pitch_velocity >= pitch_velocity_95_per) %>% 
+  # Summarize the metrics for each player-date group.
+  summarize(
+    # Keep the original calculated values from mutate.
+    pitch_gross_total = first(pitch_gross_total),
+    pitch_velocity_95_per = first(pitch_velocity_95_per),
+    max_pitch_velocity_unfiltered = first(max_pitch_velocity_unfiltered),
+    
+    # Calculate the in-zone and out-of-zone swing metrics.
+    pitches_in_zone = sum(in_zone == TRUE, na.rm = TRUE),
+    pitches_out_zone = sum(in_zone == FALSE, na.rm = TRUE),
+    total_pitches = n(),
+    
+    # Compute percentages (using max(1, …) to avoid division by zero).
+    pitches_in_zone_pct = 100 * max(1, pitches_in_zone) / total_pitches,
+    pitches_out_zone_pct = 100 * max(1, pitches_out_zone) / total_pitches,
+    
+    # Maximum pitch velocity after filtering.
+    max_pitch_velocity_filtered = max(pitch_velocity),
+    .groups = "drop"
+  ) %>%
+  # Arrange by player and date for clarity.
+  arrange(player_name, date)
+
+# Create a filtered version of all_processed that only includes pitches at or above 95% of max velocity
+all_processed_filtered <- all_processed %>%
+  # Remove rows with missing pitch velocity
+  filter(!is.na(pitch_velocity)) %>%
+  # Group by player and date
+  group_by(player_name, date) %>%
+  # Calculate 95% of max velocity threshold for each player-date
+  mutate(
+    pitch_velocity_95_per = 0.95 * max(pitch_velocity)
+  ) %>%
+  # Keep only pitches at or above the 95% threshold
+  filter(pitch_velocity >= pitch_velocity_95_per) %>%
+  # Remove the helper column
+  select(-pitch_velocity_95_per) %>%
+  ungroup()
+
+# Print the row counts to verify filtering
+cat("Original all_processed rows:", nrow(all_processed), "\n")
+cat("Filtered all_processed rows:", nrow(all_processed_filtered), "\n")
+cat("Percentage of rows kept:", round(nrow(all_processed_filtered)/nrow(all_processed)*100, 1), "%\n")
+
+
+
+# ----- Important Metrics with New Categories -----
+important_metrics <- tibble(
+  variable = c(
+    # Elbow Metrics
+    "meev", "elb_flex_mer", "elb_flex_fc", 
+    # Shoulder Metrics
+    "msrv", "sho_horz_ab_ad_fc", "sho_ab_ad_fc", "sho_ab_ad_mer", "sho_rot_mer", "sho_ab_ad_br",
+    # Torso Metrics
+    "mtrv", "trunk_rotation_fc", "max_hip_sho_sep", "hip_sho_sep_fc",
+    # Leg & Pelvis Metrics
+    "mprv", "pelvis_rotation_fc", "lead_knee_ang_vel_max", "lead_knee_flex_fc", "lead_knee_flex_br",
+    # General Pitch Metrics
+    "max_com_ap_vel", "stride_length_percent", "step_width_ft_strike_in", "pitch_velocity",
+    # Pitch Location
+    "pitches_in_zone", "pitches_out_zone"
+  ),
+  category = c(
+    rep("Elbow Metrics", 3),
+    rep("Shoulder Metrics", 6),
+    rep("Torso Metrics", 4),
+    rep("Leg & Pelvis Metrics", 5),
+    rep("General Pitch Metrics", 4),
+    rep("Pitch Location", 2)
+  ),
+  display_name = c(
+    # Elbow Metrics
+    "Max Elbow Ext Velo (deg/s)", "Max Elbow Flexion (deg)", "Elbow Flexion at FC (deg)", 
+    # Shoulder Metrics
+    "Max Shoulder IR Velo (deg/s)", "Shoulder Horiz Abd at FC (deg)", "Shoulder Abd at FC (deg)", "Shoulder Abd at MER (deg)", "External Rotation at MER (deg)", "Shoulder Abd at BR (deg)",
+    # Torso Metrics
+    "Max Torso Rot Velo (deg/s)", "Trunk Rotation at FC (deg)", "Max Hip Shoulder Separation (deg)", "Hip Shoulder at FC (deg)",
+    # Leg & Pelvis Metrics
+    "Max Pelvis Rot Velo (deg/s)", "Pelvis Rot at FC (deg)", "Lead Knee Ext Velo (deg/s)", "Lead Knee Fx at FC (deg)", "Lead Knee Fx at BR (deg)",
+    # General Pitch Metrics
+    "Max COM Velocity (m/s)", "Stride Length (% of Ht)", "Stride Width (in)", "Pitch Velocity (mph)",
+    # Pitch Location
+    "Pitches In Zone (%)", "Pitches Out Zone (%)"
+  ),
+  units = c(
+    # Elbow Metrics
+    "degrees/sec", "degrees", "degrees", 
+    # Shoulder Metrics
+    "degrees/sec", "degrees", "degrees", "degrees", "degrees", "degrees",
+    # Torso Metrics
+    "degrees/sec", "degrees", "degrees", "degrees",
+    # Leg & Pelvis Metrics
+    "degrees/sec", "degrees", "degrees/sec", "degrees", "degrees",
+    # General Pitch Metrics
+    "m/s", "%", "inches", "mph",
+    # Pitch Location
+    "%", "%"
+  ),
+  is_percentage = c(
+    # Elbow Metrics
+    FALSE, FALSE, FALSE, 
+    # Shoulder Metrics
+    FALSE, FALSE, FALSE, FALSE, FALSE, FALSE,
+    # Torso Metrics
+    FALSE, FALSE, FALSE, FALSE,
+    # Leg & Pelvis Metrics
+    FALSE, FALSE, FALSE, FALSE, FALSE,
+    # General Pitch Metrics
+    FALSE, TRUE, FALSE, FALSE,
+    # Pitch Location
+    TRUE, TRUE
+  ),
+  higher_is_better = c(
+    # Elbow Metrics
+    TRUE, NA, NA, 
+    # Shoulder Metrics
+    TRUE, NA, NA, NA, NA, NA,
+    # Torso Metrics
+    TRUE, NA, TRUE, NA,
+    # Leg & Pelvis Metrics
+    TRUE, NA, TRUE, NA, NA,
+    # General Pitch Metrics
+    TRUE, TRUE, NA, TRUE,
+    # Pitch Location
+    TRUE, FALSE
+  ),
+  optimal_min = c(
+    # Elbow Metrics - Max desired for meev
+    2432, 71.1, 91.4, 
+    # Shoulder Metrics - Max desired for msrv
+    4699, -37.3, 74.3, 87.5, 173, 91.9,
+    # Torso Metrics - Max desired for mtrv
+    1106, -26.3, 49.8, 47.9,
+    # Leg & Leg & Pelvis Metrics - Max desired for mprv and lead_knee_ang_vel_max
+    637, 27.7, -334, 43.5, 30.5,
+    # General Pitch Metrics - Max desired for max_com_ap_vel and pitch_velocity
+    2.86, 85.8, -0.667, 93.7,
+    # Pitch Location - Max desired for pitches_in_zone
+    70, 0
+  ),
+  optimal_max = c(
+    # Elbow Metrics - Max desired for meev
+    3084, 86.0, 115, 
+    # Shoulder Metrics - Max desired for msrv
+    6057, -23.6, 86.4, 95.2, 186, 99.3,
+    # Torso Metrics - Max desired for mtrv
+    1388, -10.7, 62.2, 60.4,
+    # Leg & Leg & Pelvis Metrics - Max desired for mprv and lead_knee_ang_vel_max
+    935, 43.4, -87.5, 53.0, 53.0,
+    # General Pitch Metrics - Max desired for max_com_ap_vel and pitch_velocity
+    3.50, 93.5, 5.00, 102,
+    # Pitch Location - Max desired for pitches_in_zone
+    100, 30
+  )
+)
+
+# Add this after the important_metrics definition
+cat("step_width_ft_strike_in status in important_metrics:\n")
+print(important_metrics %>% filter(variable == "step_width_ft_strike_in"))
+
+# After creating important_metrics, define explicit ordering vectors for each category
+elbow_metrics_order <- c(
+  "Max Elbow Ext Velo (deg/s)", "Max Elbow Flexion (deg)", "Elbow Flexion at FC (deg)"
+)
+
+shoulder_metrics_order <- c(
+  "Max Shoulder IR Velo (deg/s)", "Shoulder Horiz Abd at FC (deg)", "Shoulder Abd at FC (deg)", 
+  "Shoulder Abd at MER (deg)", "External Rotation at MER (deg)", "Shoulder Abd at BR (deg)"
+)
+
+torso_metrics_order <- c(
+  "Max Torso Rot Velo (deg/s)", "Trunk Rotation at FC (deg)", "Max Hip Shoulder Separation (deg)", "Hip Shoulder at FC (deg)"
+)
+
+pelvis_metrics_order <- c(
+  "Max Pelvis Rot Velo (deg/s)", "Pelvis Rot at FC (deg)", "Lead Knee Ext Velo (deg/s)", 
+  "Lead Knee Fx at FC (deg)", "Lead Knee Fx at BR (deg)"
+)
+
+general_pitch_metrics_order <- c(
+  "Max COM Velocity (m/s)", "Stride Length (% of Ht)", "Stride Width (in)", "Pitch Velocity (mph)"
+)
+
+pitch_location_order <- c(
+  "Pitches In Zone (%)", "Pitches Out Zone (%)"
+)
+
+# Add display_order to ensure ordering works
+important_metrics <- important_metrics %>%
+  mutate(display_order = row_number())
+
+
+
+
+
+# ----- 8. Filter for Miami Marlins Data -----
+marlins_processed <- all_processed_filtered %>%
+  filter(team_name == "Miami_Marlins")
+cat("Filtered for Miami Marlins:", nrow(marlins_processed), "rows\n")
+
+
+# First, extract metrics we want from all_processed_filtered
+all_metrics <- all_processed_filtered %>%
+  select(player_name, team_name, date,
+    # Elbow Metrics
+    meev, elb_flex_mer, elb_flex_fc, 
+    # Shoulder Metrics
+    msrv, sho_horz_ab_ad_fc, sho_ab_ad_fc, sho_ab_ad_mer, sho_rot_mer, sho_ab_ad_br,
+    # Torso Metrics
+    mtrv, trunk_rotation_fc, max_hip_sho_sep, hip_sho_sep_fc,
+    # Leg & Pelvis Metrics
+    mprv, pelvis_rotation_fc, lead_knee_ang_vel_max, lead_knee_flex_fc, lead_knee_flex_br,
+    # General Pitch Metrics
+    max_com_ap_vel, stride_length_percent, step_width_ft_strike_in, pitch_velocity
+  )
+
+# Merge in the daily percentage stats
+all_metrics_with_pct <- all_metrics %>%
+  left_join(
+    player_daily_stats %>% 
+      select(player_name, date, pitches_in_zone, pitches_out_zone, 
+             pitches_in_zone_pct, pitches_out_zone_pct),
+    by = c("player_name", "date")
+  )
+
+# Convert to long format
+all_long <- all_metrics_with_pct %>%
+  pivot_longer(
+    cols = c(
+      # All numerical columns
+      meev, elb_flex_mer, elb_flex_fc, sho_rot_mer,
+      msrv, sho_horz_ab_ad_fc, sho_ab_ad_fc, sho_ab_ad_mer, sho_ab_ad_br,
+      mtrv, trunk_rotation_fc, max_hip_sho_sep, hip_sho_sep_fc,
+      mprv, pelvis_rotation_fc, lead_knee_ang_vel_max, lead_knee_flex_fc, lead_knee_flex_br,
+      max_com_ap_vel, stride_length_percent, step_width_ft_strike_in, pitch_velocity,
+      pitches_in_zone, pitches_out_zone, pitches_in_zone_pct, pitches_out_zone_pct
+    ),
+    names_to = "variable",
+    values_to = "raw_value"
+  ) %>%
+  # Join with metric definitions
+  inner_join(important_metrics, by = "variable") %>%
+  # Remove NA values
+  filter(!is.na(raw_value))
+
+# Calculate league averages and std dev for reference (no plus scores)
+all_long <- all_long %>%
+  group_by(variable) %>%
+  mutate(
+    # Calculate league average and SD for reference
+    league_avg = mean(raw_value, na.rm = TRUE),
+    league_sd = sd(raw_value, na.rm = TRUE)
+  ) %>%
+  ungroup()
+
+# Filter to just Marlins data 
+marlins_long <- all_long %>%
+  filter(team_name == "Miami_Marlins")
+
+# ----- 10. Prepare Data with Both Daily and Season Metrics -----
+# Get latest data for each player
+marlins_latest <- marlins_long %>%
+  group_by(player_name, variable) %>%
+  filter(date == max(date, na.rm = TRUE)) %>%
+  mutate(data_type = "Latest Event") %>%
+  ungroup()
+
+# Calculate season summary for each player and metric
+marlins_season <- marlins_long %>%
+  group_by(player_name, variable, display_name, category, units, is_percentage, 
+           higher_is_better, optimal_min, optimal_max) %>%
+  summarize(
+    raw_value = mean(raw_value, na.rm = TRUE),
+    raw_min = min(raw_value, na.rm = TRUE),
+    raw_max = max(raw_value, na.rm = TRUE),
+    raw_q1 = quantile(raw_value, 0.25, na.rm = TRUE),
+    raw_q3 = quantile(raw_value, 0.75, na.rm = TRUE),
+    raw_median = median(raw_value, na.rm = TRUE),
+    raw_sd = sd(raw_value, na.rm = TRUE),
+    count = n(),
+    league_avg = first(league_avg),
+    league_sd = first(league_sd),
+    .groups = "drop"
+  ) %>%
+  mutate(data_type = "Full Season")
+
+# Combine datasets
+marlins_combined <- bind_rows(marlins_latest, marlins_season)
+
+# Updated calculate_latest_session_ranges function to process pitcher metrics
+calculate_latest_session_ranges <- function(player_name, processed_data, combined_data) {
+  # Validate inputs
+  if(!player_name %in% unique(processed_data$player_name)) {
+    stop(paste0("Player '", player_name, "' not found in processed data"))
+  }
+  
+  # Filter data for the specified player
+  player_data <- processed_data %>% 
+    filter(player_name == !!player_name)
+  
+  if(nrow(player_data) == 0) {
+    stop(paste0("No data found for player '", player_name, "'"))
+  }
+  
+  # Get the latest date for this player
+  latest_date <- max(as.Date(player_data$date), na.rm = TRUE)
+  
+  if(is.infinite(latest_date)) {
+    stop("No valid dates found in player data")
+  }
+  
+  # Filter to only include the latest date
+  latest_data <- player_data %>%
+    filter(as.Date(date) == latest_date)
+  
+  if(nrow(latest_data) == 0) {
+    stop(paste0("No data found for player '", player_name, "' on date ", latest_date))
+  }
+  
+  
+  # Define pitcher metrics of interest
+metrics <- c(
+  # Elbow Metrics
+  "meev", "elb_flex_mer", "elb_flex_fc", 
+  
+  # Shoulder Metrics
+  "msrv", "sho_horz_ab_ad_fc", "sho_ab_ad_fc", "sho_ab_ad_mer", "sho_rot_mer", "sho_ab_ad_br",
+  
+  # Torso Metrics
+  "mtrv", "trunk_rotation_fc", "max_hip_sho_sep", "hip_sho_sep_fc",
+  
+  # Leg & Pelvis Metrics
+  "mprv", "pelvis_rotation_fc", "lead_knee_ang_vel_max", "lead_knee_flex_fc", "lead_knee_flex_br",
+  
+  # General Pitch Metrics
+  "max_com_ap_vel", "stride_length_percent", "step_width_ft_strike_in", "pitch_velocity"
+)
+  
+  # Ensure all expected metrics are present
+  available_metrics <- metrics[metrics %in% colnames(latest_data)]
+  
+  if(length(available_metrics) == 0) {
+    stop("None of the required metrics are present in the data")
+  }
+  
+  # Add pitch location metrics from player_daily_stats if available
+  location_metrics <- c("pitches_in_zone", "pitches_out_zone", 
+                       "pitches_in_zone_pct", "pitches_out_zone_pct")
+  
+  # Check if we have a daily stats row for this player and date
+  daily_stats <- processed_data %>%
+    select(player_name, date) %>%
+    left_join(
+      player_daily_stats %>% 
+        select(player_name, date, one_of(location_metrics)),
+      by = c("player_name", "date")
+    ) %>%
+    filter(player_name == !!player_name, as.Date(date) == latest_date)
+  
+  # Add location metrics if available
+  if(nrow(daily_stats) > 0) {
+    for(metric in location_metrics) {
+      if(metric %in% colnames(daily_stats) && !is.na(daily_stats[[metric]][1])) {
+        latest_data[[metric]] <- daily_stats[[metric]][1]
+        available_metrics <- c(available_metrics, metric)
+      }
+    }
+  }
+  
+  # Initialize results list
+  range_results <- list()
+  
+  # Calculate ranges for each available metric
+  for (metric in available_metrics) {
+    # Extract values for this metric
+    values <- latest_data[[metric]]
+    
+    # Skip if no values are available
+    if (length(values[!is.na(values)]) < 1) {
+      next
+    }
+    
+    # Calculate statistics with safety checks
+    # Remove NA values and check if we have enough data
+    valid_values <- values[!is.na(values) & !is.nan(values) & is.finite(values)]
+    valid_count <- length(valid_values)
+    
+    if (valid_count >= 3) {
+      range_stats <- data.frame(
+        metric = metric,
+        count = valid_count,
+        min = min(valid_values, na.rm = TRUE),
+        q1 = quantile(valid_values, 0.25, na.rm = TRUE),
+        median = median(valid_values, na.rm = TRUE),
+        q3 = quantile(valid_values, 0.75, na.rm = TRUE),
+        max = max(valid_values, na.rm = TRUE),
+        sd = sd(valid_values, na.rm = TRUE)
+      )
+    } else if (valid_count > 0) {
+      # For very small samples, use simpler statistics
+      range_stats <- data.frame(
+        metric = metric,
+        count = valid_count,
+        min = min(valid_values, na.rm = TRUE),
+        q1 = min(valid_values, na.rm = TRUE),
+        median = median(valid_values, na.rm = TRUE),
+        q3 = max(valid_values, na.rm = TRUE),
+        max = max(valid_values, na.rm = TRUE),
+        sd = if(valid_count > 1) sd(valid_values, na.rm = TRUE) else 0
+      )
+    } else {
+      # Skip this metric if no valid values
+      next
+    }
+    
+    # Add to results
+    range_results[[metric]] <- range_stats
+  }
+  
+  # Handle empty results
+  if(length(range_results) == 0) {
+    stop("No valid metrics found for player")
+  }
+  
+  # Convert list to data frame
+  range_df <- bind_rows(range_results)
+  
+  # Add player name and the latest date
+  range_df$player_name <- player_name
+  range_df$latest_date <- latest_date
+  
+  return(range_df)
+}
+
+
+
+
+
+
+
+# values <- all_metrics %>%
+#   filter(pitch_velocity >= 90) %>%
+#   # Select the desired columns without quotes - updated with all your metrics
+#   select(
+#     # Elbow Metrics
+#     meev, elb_flex_mer, elb_flex_fc, 
+#     
+#     # Shoulder Metrics
+#     msrv, sho_horz_ab_ad_fc, sho_ab_ad_fc, sho_ab_ad_mer, sho_rot_mer, sho_ab_ad_br,
+#     
+#     # Torso Metrics
+#     mtrv, trunk_rotation_fc, max_hip_sho_sep, hip_sho_sep_fc,
+#     
+#     # Leg & Pelvis Metrics
+#     mprv, pelvis_rotation_fc, lead_knee_ang_vel_max, lead_knee_flex_fc, lead_knee_flex_br,
+#     
+#     # General Pitch Metrics
+#     max_com_ap_vel, stride_length_percent, step_width_ft_strike_in, pitch_velocity
+#   ) %>%
+#   # Convert data from wide to long format, so each row represents one metric's value
+#   pivot_longer(
+#     cols = everything(),
+#     names_to = "metric",
+#     values_to = "value"
+#   ) %>%
+#   # Group by metric and compute the median, 25th percentile (Q1), 75th percentile (Q3), and max
+#   group_by(metric) %>%
+#   summarise(
+#     min = min(value, na.rm = TRUE),
+#     median = median(value, na.rm = TRUE),
+#     Q1 = quantile(value, 0.25, na.rm = TRUE),
+#     Q3 = quantile(value, 0.75, na.rm = TRUE),
+#     max = max(value, na.rm = TRUE),
+#     .groups = "drop"
+#   )
+# 
+# print(values, n = Inf)
+
+
+
+```
+
+
+
+
+```{r}
+
+
+
+
+
+
+create_latest_session_report <- function(player_name, combined_data, processed_data,
+                                       exclude_categories = NULL, complete_player_data = NULL) {
+  # Use complete_player_data for historical comparison if provided
+  historical_data <- if(!is.null(complete_player_data)) complete_player_data else processed_data
+  
+  # Calculate ranges from the latest session data
+  range_df <- calculate_latest_session_ranges(player_name, processed_data, combined_data)
+
+  
+  cat("Debugging step_width_ft_strike_in metric:\n")
+  cat("Is step_width_ft_strike_in in processed_data columns:", "step_width_ft_strike_in" %in% colnames(processed_data), "\n")
+  if("step_width_ft_strike_in" %in% colnames(processed_data)) {
+    cat("Number of non-NA values:", sum(!is.na(processed_data$step_width_ft_strike_in)), "\n")
+  }
+  # Calculate ranges from the latest session data
+  range_df <- calculate_latest_session_ranges(player_name, processed_data, combined_data)
+
+  # If no data was found, return a message plot
+  if (nrow(range_df) == 0) {
+    return(
+      ggplot() +
+        annotate("text", x = 0.5, y = 0.5,
+                 label = paste0("No data available for the latest session of ", player_name)) +
+        theme_void()
+    )
+  }
+
+  # Get the latest date
+  latest_date <- unique(range_df$latest_date)
+  latest_date_str <- format(latest_date, "%b %d, %Y")
+  
+  session_data <- processed_data %>%
+    filter(player_name == !!player_name, date == latest_date)
+  
+# Determine session type based on import_type
+if (nrow(session_data) > 0 && "import_type" %in% names(session_data)) {
+  # Check if import_type is not "Statcast"
+  if (!is.na(session_data$import_type[1]) && session_data$import_type[1] != "Statcast") {
+    session_type <- "Practice"
+  } else {
+    session_type <- "Game"
+  }
+} else {
+  # Default if no data or no import_type column
+  session_type <- "Event"
+}
+
+  # Match ranges to metrics in combined data
+  metric_info <- combined_data %>%
+    filter(player_name == !!player_name) %>%
+    select(variable, display_name, category, optimal_min, optimal_max, league_avg, units) %>%
+    distinct()
+
+  # Join range data with metric info
+  player_data <- range_df %>%
+    left_join(metric_info, by = c("metric" = "variable"))
+
+  # Fill in display names for any metrics without matches
+  player_data <- player_data %>%
+    mutate(
+      display_name = ifelse(is.na(display_name),
+                            gsub("_", " ", metric) %>%
+                              gsub("\\b(\\w)", "\\U\\1", ., perl = TRUE),
+                            display_name),
+      category = ifelse(is.na(category), "Other", category)
+    ) %>%
+    # Add this new section for proper ordering
+    mutate(
+      # Create a category-specific ordering factor
+      display_name = case_when(
+        category == "Elbow Metrics" ~ factor(display_name, levels = elbow_metrics_order),
+        category == "Shoulder Metrics" ~ factor(display_name, levels = shoulder_metrics_order),
+        category == "Torso Metrics" ~ factor(display_name, levels = torso_metrics_order),
+        category == "Leg & Pelvis Metrics" ~ factor(display_name, levels = pelvis_metrics_order),
+        category == "General Pitch Metrics" ~ factor(display_name, levels = general_pitch_metrics_order),
+        category == "Pitch Location" ~ factor(display_name, levels = pitch_location_order),
+        TRUE ~ factor(display_name) # Fallback for any other categories
+      )
+    ) %>%
+    # Sort the data by category and then by the factor levels
+    arrange(category, display_name)
+
+  # Filter out excluded categories if specified
+  if (!is.null(exclude_categories)) {
+    player_data <- player_data %>%
+      filter(!category %in% exclude_categories)
+  }
+  
+
+
+  # Get unique categories
+  categories <- unique(player_data$category)
+
+  # Create a list to hold individual category plots
+  category_plots <- list()
+
+  # Create separate plots for each category
+  for (cat in categories) {
+    # Filter data for this category
+    cat_data <- player_data %>%
+      filter(category == cat)
+
+    # Skip "Pitch Location" and "Other" categories for the left column charts
+    # Skip specific categories for the left column charts
+if(cat %in% c("Pitch Location", "Other") && cat != "General Pitch Metrics") {
+  next
+}
+     
+    
+    # Set number of columns based on category
+    #ncol_value <- ifelse(cat %in% c("Range of Movement", "Leg & Pelvis Metrics", "Shoulder Metrics"), 3, 4)
+      ncol_value <- ifelse(cat %in% c("Range of Movement", "Leg & Pelvis Metrics", "Elbow Metrics", "Shoulder Metrics"), 3,
+                    ifelse(cat %in% c("Torso Metrics", "General Pitch Metrics"), 2, 4))
+    # Create plot with facet_wrap for appropriate categories with wider layout
+    p <- ggplot(cat_data, aes(x = median)) +
+      # Add optimal range rectangles where available
+      geom_rect(
+        data = cat_data %>% filter(!is.na(optimal_min), !is.na(optimal_max)),
+        aes(xmin = optimal_min,
+            xmax = optimal_max,
+            ymin = -Inf,
+            ymax = Inf),
+        fill = marlins_light_blue, alpha = 0.3, color = NA
+      ) +
+      # Horizontal error bar: interquartile range (q1 to q3)
+      geom_errorbarh(
+        aes(xmin = q1, xmax = q3, y = 0.5),
+        height = 0.2,
+        color = "gray30",
+        size = 1.2
+      )
+
+    # Create a data frame to hold all raw data with display_name for faceting
+    combined_data_df <- data.frame()
+
+    
+# When looping through metrics to create density plots:
+for(i in 1:nrow(cat_data)) {
+  var_name <- cat_data$metric[i]  
+  display <- cat_data$display_name[i]
+  
+  # If this column exists in processed_data
+  if(var_name %in% colnames(processed_data)) {
+    # 1. Get latest session data - only for the specific date
+    latest_date <- unique(cat_data$latest_date)[1]
+    latest_data <- processed_data %>%
+      filter(player_name == !!player_name,
+             date == latest_date,  # Use exact date match
+             !is.na(!!sym(var_name))) %>%
+      mutate(
+        value = !!sym(var_name),
+        display_name = display,
+        data_type = "Latest Session"
+      ) %>%
+      select(display_name, value, data_type)
+    
+    # 2. Get HISTORICAL data - everything BEFORE the latest date for this player
+    historical_data_filtered <- historical_data %>%
+      filter(player_name == !!player_name,
+             date < latest_date,  # Only data PRIOR to latest session
+             !is.na(!!sym(var_name))) %>%
+      mutate(
+        value = !!sym(var_name),
+        display_name = display,
+        data_type = "Historical Data"
+      ) %>%
+      select(display_name, value, data_type)
+    
+    # Combine both datasets
+    combined_data_df <- rbind(combined_data_df, latest_data, historical_data_filtered)
+  }
+}
+
+    # Only add the density plots if we have data
+    if(nrow(combined_data_df) > 0) {
+  # Add density plots one by one
+  p <- p +
+    # First density plot for "Historical Data" (in background)
+    geom_density(
+      data = combined_data_df %>% filter(data_type == "Historical Data"),
+      aes(x = value, y = after_stat(scaled)*0.4),
+      fill = marlins_gray, alpha = 0.25,
+      position = position_nudge(y = 0.5)
+    ) +
+    # Second density plot for "Latest Session" (in foreground)
+    geom_density(
+      data = combined_data_df %>% filter(data_type == "Latest Session"),
+      aes(x = value, y = after_stat(scaled)*0.4),
+      fill = marlins_blue, alpha = 0.45,
+      position = position_nudge(y = 0.5)
+    )
+}
+
+    # Add remaining plot elements
+    p <- p +
+      # Add median point
+      geom_point(
+        aes(y = 0.5),
+        size = 3,
+        color = "#E41A1C"
+      ) +
+      # Values and counts
+      geom_text(
+        aes(y = 0.315, label = sprintf("%.1f", median)),
+        #aes(y = 0.65, label = sprintf("%.1f", median)),
+        size = 3,
+        fontface = "bold"
+      ) +
+      geom_text(
+        aes(y = 0.15, label = sprintf("n=%d", count)),
+        size = 2.5,
+        fontface = "italic",
+        color = "gray30"
+      ) +
+      facet_wrap(~ display_name, scales = "free_x", ncol = ncol_value) +
+      theme_bw() +
+      theme(
+        panel.background = element_rect(fill = "white"),
+        plot.background = element_rect(fill = "white"),
+        legend.position = "none",
+        panel.grid.major = element_blank(),
+        panel.grid.minor = element_blank(),
+        axis.text.y = element_blank(),
+        axis.ticks.y = element_blank(),
+        axis.title.y = element_blank(),
+        strip.text = element_text(size = 10, face = "bold"),
+        panel.spacing = unit(1, "lines"),
+        plot.title = element_text(size = 12, face = "bold", hjust = 0),
+        plot.margin = margin(10, 15, 10, 5)
+      ) +
+      ylim(0, 1) +
+      labs(
+        title = cat,
+        x = "Value"
+      )
+
+    # Add to the list
+    category_plots[[cat]] <- p
+  }
+
+  # Combine all plots with patchwork
+  if(requireNamespace("patchwork", quietly = TRUE)) {
+    library(patchwork)
+    
+    # Define the preferred category order
+    category_order <- c("Leg & Pelvis Metrics", "Torso Metrics", "Shoulder Metrics", 
+                        "Elbow Metrics", "General Pitch Metrics", "Pitch Location")
+    
+    # Reorder the category_plots list based on the defined order
+    ordered_plots <- list()
+    for (cat in category_order) {
+      if (cat %in% names(category_plots)) {
+        ordered_plots[[cat]] <- category_plots[[cat]]
+      }
+    }
+    
+    # Add any categories that might not be in the order list but exist in the data
+    for (cat in names(category_plots)) {
+      if (!(cat %in% category_order)) {
+        ordered_plots[[cat]] <- category_plots[[cat]]
+      }
+    }
+    
+    # Replace the original list with the ordered one
+    category_plots <- ordered_plots
+    
+    # Update the heights_vector calculation with new percentages
+    heights_vector <- numeric(length(category_plots))
+    for(i in seq_along(category_plots)) {
+      cat_name <- names(category_plots)[i]
+      if(cat_name == "Leg & Pelvis Metrics") {
+        heights_vector[i] <- 0.23 # 30% of height
+      } else if(cat_name == "Torso Metrics") {
+        heights_vector[i] <- 0.23 # 15% of height
+      } else if(cat_name == "Shoulder Metrics") {
+        heights_vector[i] <- 0.23 # 30% of height
+      } else if(cat_name == "Elbow Metrics") {
+        heights_vector[i] <- 0.08 # 15% of height
+      } else if(cat_name == "General Pitch Metrics") {
+        heights_vector[i] <- 0.23 # 15% of height
+      } else if(cat_name == "Pitch Location") {
+        heights_vector[i] <- 0.15 # 15% of height
+      } else {
+        heights_vector[i] <- 0.10 # Default for other categories
+      }
+    }
+    
+    # Use the dynamic heights vector
+    combined_plot <- wrap_plots(
+      category_plots, 
+      ncol = 1, 
+      heights = heights_vector
+    )
+    
+    # Add annotation
+    combined_plot <- combined_plot +
+      plot_annotation(
+        title = paste0(player_name, " - Latest ", session_type, " Performance (All data filtered to 95%+ mph Pitches)"),
+        subtitle = paste0("Session Date: ", latest_date_str,
+                          "\nBlue rectangles show all Kinatrax >90 norm ranges | For rotation 3rd base = 0 deg", 
+                          "\nDensity plots: Gray = Full Historical 95%+ Data for ", player_name, " | Blue = Session Date 95%+ Data"),
+        caption = "Red dots show median values | Thick bars: interquartile range (25%-75%)",
+        theme = theme(
+          plot.title = element_text(size = 16, face = "bold"),
+          plot.subtitle = element_text(size = 10),
+          plot.caption = element_text(size = 8, hjust = 0)
+        )
+      )
+    
+    return(combined_plot)
+  } else {
+    # If patchwork is not available, return just the first plot with a warning
+    warning("Package 'patchwork' is required to combine plots. Returning first category plot only.")
+    return(category_plots[[1]])
+  }
+}
+
+
+```
+
+
+
+
+
+
+```{r}
+create_latest_pitch_zone_plot <- function(player_name, processed_data, unfiltered_data = NULL) {
+  # Validate input data
+  if(!player_name %in% unique(processed_data$player_name)) {
+    warning(paste0("Player '", player_name, "' not found in processed data"))
+    return(NULL)
+  }
+  
+  # Filter data for the specified player
+  player_data <- processed_data %>% 
+    filter(player_name == !!player_name)
+  
+  if(nrow(player_data) == 0) {
+    warning(paste0("No data found for player '", player_name, "'"))
+    return(NULL)
+  }
+  
+  # Check for required columns
+  required_cols <- c("date", "plate_location_side", "plate_location_height", 
+                     "pitch_call", "in_zone", "pitched_strike_combined")
+  missing_cols <- required_cols[!required_cols %in% colnames(player_data)]
+  
+  if(length(missing_cols) > 0) {
+    warning(paste0("Missing required columns: ", paste(missing_cols, collapse = ", ")))
+    return(NULL)
+  }
+  
+  # Get the latest date safely
+  latest_date <- max(as.Date(player_data$date), na.rm = TRUE)
+  
+  # Get total unfiltered pitches if unfiltered data is provided
+unfiltered_total <- NA
+if (!is.null(unfiltered_data)) {
+  unfiltered_total <- unfiltered_data %>%
+    filter(player_name == !!player_name, 
+           as.Date(date) == latest_date) %>%
+    nrow()
+}
+  
+  if(is.infinite(latest_date)) {
+    warning("No valid dates found in player data")
+    return(NULL)
+  }
+  
+  # Filter to only the latest date
+  latest_data <- player_data %>%
+    filter(as.Date(date) == latest_date)
+  
+  
+  # Simplify pitch categorization
+  latest_data <- latest_data %>%
+    mutate(
+      # Just determine if it's a strike or ball based on zone location
+      pitch_type = if_else(in_zone == TRUE, "Strike", "Ball"),
+      
+      # Use a separate variable to indicate if the call was correct
+      called_correctly = case_when(
+        in_zone == TRUE & pitch_call == "C" ~ TRUE,     # Strike called correctly
+        in_zone == FALSE & pitch_call == "B" ~ TRUE,    # Ball called correctly
+        in_zone == TRUE & pitch_call == "B" ~ FALSE,    # Strike called as ball
+        in_zone == FALSE & pitch_call == "C" ~ FALSE,   # Ball called as strike
+        TRUE ~ NA                                           # No call or missing data
+      )
+    ) %>%
+    # Keep only rows with valid location data
+    filter(!is.na(plate_location_side) & !is.na(plate_location_height))
+
+
+  
+  # If no data is found, return NULL
+  if (nrow(latest_data) == 0) {
+    warning("No valid pitch location data found for the latest session")
+    return(NULL)
+  }
+  
+  latest_date_str <- format(latest_date, "%b %d, %Y")
+  
+  # Calculate pitch location metrics safely
+  total_pitches <- nrow(latest_data)
+  in_zone_count <- sum(latest_data$in_zone == TRUE, na.rm = TRUE)
+  out_zone_count <- sum(latest_data$in_zone == FALSE, na.rm = TRUE)
+  
+  # Calculate percentages
+  in_zone_pct <- ifelse(total_pitches > 0, in_zone_count / total_pitches * 100, 0)
+  out_zone_pct <- ifelse(total_pitches > 0, out_zone_count / total_pitches * 100, 0)
+  
+  
+  # Calculate called strike percentages
+  called_strikes <- sum(latest_data$pitch_call == "C", na.rm = TRUE)
+  called_strikes_pct <- ifelse(total_pitches > 0, called_strikes / total_pitches * 100, 0)
+  
+  # Get pitcher handedness safely
+  handedness <- "Right"  # Default
+  if("ball_pitcher_handedness" %in% colnames(latest_data)) {
+    pitcher_data <- latest_data %>%
+      filter(!is.na(ball_pitcher_handedness)) 
+    
+    if(nrow(pitcher_data) > 0) {
+      handedness <- pitcher_data$ball_pitcher_handedness[1]
+    }
+  }
+  
+  # Define the strike zone dimensions (in feet)
+  zone_width <- 17/12  # convert to feet (17 inches)
+  zone_height_min <- 1.6  # approximately knee height in feet
+  zone_height_max <- 3.4  # approximately mid-chest height in feet
+  
+  # Define the zone boundaries
+  zone <- list(
+    side_min = -zone_width/2,
+    side_max = zone_width/2,
+    height_min = zone_height_min,
+    height_max = zone_height_max
+  )
+  
+  # Define unified labels for colors
+
+common_labels <- c(
+  "strike_in_zone" = "Strike (In Zone)",
+  "ball_out_zone" = "Ball (Out of Zone)",
+  "strike_out_zone" = "Strike (Out of Zone, Favorable)",
+  "ball_in_zone" = "Ball (In Zone, Unfavorable)",
+  "in_zone_no_call" = "In Zone (No Call/Hit/Foul)",
+  "out_zone_no_call" = "Out of Zone (No Call/Hit/Foul)",
+  "unknown_zone" = "Unknown Zone",
+  "other_pitch" = "Other Pitch"
+)
+
+
+  
+
+
+
+# Create zone plot with simplified categorization
+  zone_plot <- ggplot(latest_data, aes(x = -plate_location_side, y = plate_location_height)) +
+    # Draw the strike zone rectangle
+    geom_rect(
+      xmin = -zone$side_max, xmax = -zone$side_min,
+      ymin = zone$height_min, ymax = zone$height_max,
+      fill = NA, color = "black", linetype = "dashed"
+    ) +
+    # Plot points with simplified colors and shapes
+    geom_point(
+      aes(
+        color = pitch_type,
+        # Use squares for incorrect calls, circles for correct calls or no calls
+        shape = if_else(is.na(called_correctly), "No Call", 
+                        if_else(called_correctly, "Correct Call", "Incorrect Call"))
+      ),
+      alpha = 0.8,
+      size = 3,
+      stroke = 1.2
+    ) +
+    # Add velocity labels
+    geom_text(
+      aes(label = sprintf("%.0f", pitch_velocity)),
+      size = 2.6,
+      hjust = -0.5,
+      vjust = 0.3,
+      check_overlap = TRUE,
+      color = "black",
+      fontface = "bold"
+    ) +
+    # Set colors - just strike (green) or ball (blue)
+    scale_color_manual(
+      values = c(
+        "Strike" = "#1a9850",  # Green
+        "Ball" = "#4575b4"     # Blue
+      ),
+      name = "Pitch Type"
+    ) +
+    # Set shapes - square for incorrect calls
+   scale_shape_manual(
+  values = c(
+    "Correct Call" = 16,       # Circle
+    "Incorrect Call" = 15,     # Square
+    "No Call" = 1              # Empty circle
+  ),
+  name = "Call Accuracy"
+) +
+    # Configure legend
+    guides(
+      color = guide_legend(override.aes = list(size = 4)),
+      shape = guide_legend(override.aes = list(size = 4, alpha = 0.9))
+    ) +
+    # Add pitcher indicator based on handedness using annotate
+  {
+  if (tolower(handedness) == "left") {
+    # Left-handed pitcher - in pitcher's view, on the right side
+    list(
+      annotate("point", x = 1.2, y = 0.05, size = 5, color = "darkgray"),
+      annotate("text", x = 1.2, y = 0.2, label = "L Handed", fontface = "bold")
+    )
+  } else {
+    # Right-handed pitcher - in pitcher's view, on the left side
+    list(
+      annotate("point", x = -1.2, y = 0.05, size = 5, color = "darkgray"),
+      annotate("text", x = -1.2, y = 0.2, label = "R Handed", fontface = "bold")
+    )
+  }
+} +
+
+
+    # Add annotation for perspective
+    annotate(
+      "text",
+      x = 2, y = 5,
+      label = "Pitchers's View",
+      hjust = 0, size = 3,
+      fontface = "italic"
+    ) +
+
+    # Set equal aspect ratio and limits
+  coord_fixed(
+  xlim = c(-3.0, 3.0), # Expanded from -2.5, 2.5
+  ylim = c(-1.0, 6.0)  # Expanded from -0.5, 5.5
+) +
+
+    # Set theme
+    theme_minimal() +
+    theme(
+      legend.position = "bottom",
+      legend.box = "vertical",
+      panel.grid.minor = element_blank(),
+      panel.grid.major = element_line(color = "gray90"),
+      plot.title = element_text(size = 14, face = "bold"),
+      plot.subtitle = element_text(size = 10),
+      legend.title = element_text(size = 10),
+      legend.text = element_text(size = 8)
+    ) +
+    labs(
+  title = "Pitch Location & Velo",
+subtitle = paste0("Session Date: ", latest_date_str, 
+                  " (Numbers indicate velocity in mph)\n",
+                  "Circles = pitches at ≥95% max velo; numbers w/o circles = all pitches in data"),
+  x = "Horizontal Location (ft from center)",
+  y = "Vertical Location (ft from ground)"
+)
+
+   table_plot <- ggplot() +
+    annotate("text", x = 0, y = 0.9, label = "Pitch Metrics", fontface = "bold", size = 4.5) +
+    
+    # In-zone percentage
+    annotate("text", x = -0.35, y = 0.7, label = "In-Zone %:", hjust = 0, size = 3.5) +
+    annotate("text", x = 0.35, y = 0.7, label = sprintf("%.1f%%", in_zone_pct),
+             hjust = 1, size = 3.5, fontface = "bold",
+             color = ifelse(in_zone_pct >= 60, "darkgreen", "darkred")) +
+    
+    # Ball percentage
+    annotate("text", x = -0.35, y = 0.5, label = "Ball %:", hjust = 0, size = 3.5) +
+    annotate("text", x = 0.35, y = 0.5, label = sprintf("%.1f%%", out_zone_pct),
+             hjust = 1, size = 3.5, fontface = "bold",
+             color = ifelse(out_zone_pct <= 25, "darkgreen", "darkred"))
+  
+  # Add different content based on whether we have unfiltered data
+  if (!is.na(unfiltered_total)) {
+    # We have both unfiltered and filtered data
+    table_plot <- table_plot +
+      # Total unfiltered pitches
+      annotate("text", x = -0.35, y = 0.3, label = "Total Session Pitches:", hjust = 0, size = 3) +
+      annotate("text", x = 0.35, y = 0.3, label = as.character(unfiltered_total), 
+              hjust = 1, size = 3, fontface = "bold") +
+      # Filtered pitches
+      annotate("text", x = -0.35, y = 0.2, label = "Filtered (95% Velo) Pitches:", hjust = 0, size = 3) +
+      annotate("text", x = 0.35, y = 0.2, label = as.character(total_pitches), 
+              hjust = 1, size = 3, fontface = "bold") +
+      # Called strikes
+      annotate("text", x = -0.35, y = 0.0, label = "Called Strikes:", hjust = 0, size = 3) +
+      annotate("text", x = 0.35, y = 0.0, label = as.character(called_strikes), 
+              hjust = 1, size = 3, fontface = "bold")
+  } else {
+    # We only have filtered data
+    table_plot <- table_plot +
+      # Total pitches (filtered only)
+      annotate("text", x = -0.35, y = 0.3, label = "Total Session Pitches:", hjust = 0, size = 3) +
+      annotate("text", x = 0.35, y = 0.3, label = as.character(total_pitches), 
+              hjust = 1, size = 3, fontface = "bold") +
+      # Called strikes
+      annotate("text", x = -0.35, y = 0.1, label = "Called Strikes:", hjust = 0, size = 3) +
+      annotate("text", x = 0.35, y = 0.1, label = as.character(called_strikes), 
+              hjust = 1, size = 3, fontface = "bold")
+  }
+  
+  # Add theme settings after the conditional content
+  table_plot <- table_plot +
+    theme_void() +
+    theme(
+      plot.background = element_rect(fill = "white", color = "gray80"),
+      plot.margin = margin(10, 10, 10, 10)
+    ) +
+    xlim(-0.5, 0.5) +
+    ylim(-0.1, 1)
+  
+  # Return both plots for combining later
+  return(list(zone_plot = zone_plot, table_plot = table_plot))
+}
+
+
+
+
+
+
+
+create_general_pitch_metrics <- function(player_name, combined_data, processed_data, complete_player_data = NULL) {
+  # Use complete_player_data for historical comparison if provided
+  historical_data <- if(!is.null(complete_player_data)) complete_player_data else processed_data
+  
+  # Calculate ranges from the latest session data
+  range_df <- calculate_latest_session_ranges(player_name, processed_data, combined_data)
+  
+  # Get the latest date
+  latest_date <- unique(range_df$latest_date)
+  latest_date_str <- format(latest_date, "%b %d, %Y")
+  
+  # Match ranges to metrics in combined data
+  metric_info <- combined_data %>%
+    filter(player_name == !!player_name) %>%
+    select(variable, display_name, category, optimal_min, optimal_max, league_avg, units) %>%
+    distinct()
+  
+  # Join range data with metric info
+  player_data <- range_df %>%
+    left_join(metric_info, by = c("metric" = "variable"))
+  
+  # Filter for only General Pitch Metrics
+  general_metrics_data <- player_data %>%
+    filter(category == "General Pitch Metrics")
+  
+  # Set a FIXED number of columns - always 4 for these metrics
+  ncol_value <- 4
+  
+  # Create a horizontal plot for General Pitch Metrics
+  p <- ggplot(general_metrics_data, aes(x = median)) +
+    # Add optimal range rectangles where available
+    geom_rect(
+      data = general_metrics_data %>% filter(!is.na(optimal_min), !is.na(optimal_max)),
+      aes(xmin = optimal_min,
+          xmax = optimal_max,
+          ymin = -Inf,
+          ymax = Inf),
+      fill = marlins_light_blue, alpha = 0.3, color = NA
+    ) +
+    # Horizontal error bar: interquartile range (q1 to q3)
+    geom_errorbarh(
+      aes(xmin = q1, xmax = q3, y = 0.5),
+      height = 0.2,
+      color = "gray30",
+      size = 1.2
+    )
+  
+  # Create a data frame to hold all raw data with display_name for faceting
+  combined_data_df <- data.frame()
+  
+  # Loop through each metric in general_metrics_data
+  for(i in 1:nrow(general_metrics_data)) {
+    var_name <- general_metrics_data$metric[i]
+    display <- general_metrics_data$display_name[i]
+    
+    # If this column exists in processed_data
+    if(var_name %in% colnames(processed_data)) {
+      # Get latest session data
+      latest_date <- unique(general_metrics_data$latest_date)[1]
+      latest_data <- processed_data %>%
+        filter(player_name == !!player_name,
+              date == latest_date,
+              !is.na(!!sym(var_name))) %>%
+        mutate(
+          value = !!sym(var_name),
+          display_name = display,
+          data_type = "Latest Session"
+        ) %>%
+        select(display_name, value, data_type)
+      
+      # CHANGED THIS SECTION: Get all historical data using the full dataset
+      all_data <- historical_data %>%  # Use historical_data instead of processed_data
+        filter(player_name == !!player_name,
+              !is.na(!!sym(var_name))) %>%
+        mutate(
+          value = !!sym(var_name),
+          display_name = display,
+          data_type = "All Data"
+        ) %>%
+        select(display_name, value, data_type)
+      
+      combined_data_df <- rbind(combined_data_df, latest_data, all_data)
+    }
+  }
+  
+  # Add density plots if we have data
+  if(nrow(combined_data_df) > 0) {
+    p <- p +
+      geom_density(
+        data = combined_data_df %>% filter(data_type == "All Data"),
+        aes(x = value, y = after_stat(scaled)*0.4),
+        fill = marlins_gray, alpha = 0.25,
+        position = position_nudge(y = 0.5)
+      ) +
+      geom_density(
+        data = combined_data_df %>% filter(data_type == "Latest Session"),
+        aes(x = value, y = after_stat(scaled)*0.4),
+        fill = marlins_blue, alpha = 0.45,
+        position = position_nudge(y = 0.5)
+      )
+  }
+  
+  # Add the rest of the elements (point, text, etc.)
+  p <- p +
+    geom_point(aes(y = 0.5), size = 3, color = "#E41A1C") +
+    geom_text(aes(y = 0.315, label = sprintf("%.1f", median)), size = 3, fontface = "bold") +
+    geom_text(aes(y = 0.15, label = sprintf("n=%d", count)), size = 2.5, fontface = "italic", color = "gray30") +
+    facet_wrap(~ display_name, scales = "free_x", ncol = ncol_value) +
+    theme_bw() +
+    theme(
+      panel.background = element_rect(fill = "white"),
+      plot.background = element_rect(fill = "white"),
+      legend.position = "none",
+      panel.grid.major = element_blank(),
+      panel.grid.minor = element_blank(),
+      axis.text.y = element_blank(),
+      axis.ticks.y = element_blank(),
+      axis.title.y = element_blank(),
+      strip.text = element_text(size = 10, face = "bold"),
+      panel.spacing = unit(1, "lines"),
+      plot.title = element_text(size = 12, face = "bold", hjust = 0),
+      plot.margin = margin(5, 5, 5, 5)
+    ) +
+    ylim(0, 1) +
+    labs(
+      title = "General Pitch Metrics",
+      x = "Value"
+    )
+  
+  return(p)
+}
+
+
+
+
+
+```
+
+
+
+
+
+```{r}
+
+
+
+create_latest_session_profile <- function(player_name, 
+                                          combined_data, 
+                                          processed_data, 
+                                          unfiltered_data = NULL, 
+                                          layout_type = "option3", 
+                                          filter_date = NULL) {
+  # Get the threshold date for this player
+  latest_date <- NA
+  tryCatch({
+    # Extract data for this player
+    player_data <- processed_data %>% 
+      filter(player_name == !!player_name)
+    
+    # If filter_date is provided, use it; otherwise, use the player's latest session date
+    if (!is.null(filter_date)) {
+      latest_date <- as.Date(filter_date)
+    } else if(nrow(player_data) > 0) {
+      latest_date <- max(as.Date(player_data$date), na.rm = TRUE)
+    }
+  }, error = function(e) {
+    message("Could not extract date for ", player_name, ": ", e$message)
+  })
+  
+  # KEEP your original filtering - all data on or after threshold date
+  processed_data_filtered <- processed_data %>%
+    filter(as.Date(date) >= latest_date)
+  
+  # ADD new filtering - only exact latest date for pitch zone
+  # latest_session_data <- processed_data %>%
+  #   filter(player_name == !!player_name, as.Date(date) == latest_date)
+  
+  latest_session_data <- processed_data_filtered %>%
+  filter(player_name == !!player_name, as.Date(date) == latest_date)
+  
+  # Get the performance plot using processed_data_filtered (as in original)
+  performance_plot <- tryCatch({
+    create_latest_session_report(player_name, combined_data, processed_data_filtered, 
+                               exclude_categories = c("General Pitch Metrics"),
+                               complete_player_data = processed_data) 
+  }, error = function(e) {
+    message("Error creating latest session report: ", e$message)
+    ggplot() + 
+      annotate("text", x = 0.5, y = 0.5, 
+               label = paste0("Could not create latest session report for ", player_name, 
+                              "\nError: ", e$message)) +
+      theme_void()
+  })
+  
+  # Get General Pitch Metrics using processed_data_filtered (as in original)
+  general_metrics_plot <- tryCatch({
+    create_general_pitch_metrics(player_name, combined_data, processed_data_filtered,
+                                complete_player_data = processed_data)
+  }, error = function(e) {
+    message("Error creating general pitch metrics: ", e$message)
+    ggplot() + 
+      annotate("text", x = 0.5, y = 0.5, 
+               label = "Could not create general pitch metrics") +
+      theme_void()
+  })
+  
+  # For pitch plots, use ONLY the latest session data
+  pitch_plots <- tryCatch({
+    create_latest_pitch_zone_plot(player_name, latest_session_data, unfiltered_data)
+  }, error = function(e) {
+    message("Error creating latest pitch zone plot: ", e$message)
+    NULL
+  })
+  
+  # Rest of the function remains unchanged
+  
+  # Create result list with all plots
+  result <- list(
+    performance_plot = performance_plot,
+    general_metrics_plot = general_metrics_plot
+  )
+  
+  if (!is.null(pitch_plots)) {
+    result$zone_plot <- pitch_plots$zone_plot
+    result$table_plot <- pitch_plots$table_plot
+    
+    # NEW LAYOUT OPTION: Three sections
+    option3_display <- function() {
+      # Set up the viewport layout
+      grid::grid.newpage()
+      
+      # Create a main viewport with 2 rows - top row for metrics and plot, bottom row for general metrics
+      grid::pushViewport(grid::viewport(layout = grid::grid.layout(2, 1, heights = c(0.84, 0.16))))
+      
+      # For the top row, create a 2-column layout for metrics and zone plot
+      grid::pushViewport(grid::viewport(layout.pos.col = 1, layout.pos.row = 1))
+      grid::pushViewport(grid::viewport(layout = grid::grid.layout(1, 2, widths = c(1.8, 1.2))))
+      
+      # Draw the performance plot in the left column of top row
+      print(performance_plot, vp = grid::viewport(layout.pos.col = 1, layout.pos.row = 1))
+      
+      # Create a viewport for the right column with 2 rows
+      grid::pushViewport(grid::viewport(layout.pos.col = 2, layout.pos.row = 1))
+      grid::pushViewport(grid::viewport(layout = grid::grid.layout(2, 1, heights = c(0.8, 0.2))))
+      
+      # Draw the zone plot in the top of right column
+      print(pitch_plots$zone_plot, vp = grid::viewport(layout.pos.col = 1, layout.pos.row = 1))
+      
+      # Draw the table plot in the bottom of right column
+      print(pitch_plots$table_plot, vp = grid::viewport(layout.pos.col = 1, layout.pos.row = 2))
+      
+      # Pop back to the main layout
+      grid::popViewport(4)
+      
+      # Draw the general metrics plot in the bottom row (full width)
+      print(general_metrics_plot, vp = grid::viewport(layout.pos.col = 1, layout.pos.row = 2))
+    }
+    
+    result$display_combined <- option3_display
+    
+  } else {
+    # Simplified layout without pitch plots
+    result$display_combined <- function() {
+      grid::grid.newpage()
+      grid::pushViewport(grid::viewport(layout = grid::grid.layout(2, 1, heights = c(0.8, 0.2))))
+      print(performance_plot, vp = grid::viewport(layout.pos.col = 1, layout.pos.row = 1))
+      print(general_metrics_plot, vp = grid::viewport(layout.pos.col = 1, layout.pos.row = 2))
+    }
+  }
+  
+  result$latest_date <- latest_date
+  
+  # Add a function to save to PDF with proper dimensions
+  result$save_to_pdf <- function(filename, width = 13, height = 16) {
+    pdf(filename, width = width, height = height)
+    result$display_combined()
+    dev.off()
+    message(paste("Report saved to", filename))
+  }
+  
+  return(result)
+}
+
+
+# test_pitcher <- "Sandy_Alcantara"
+# 
+# # Example usage:
+# # Option 1: Traditional layout with wider right column
+# test_report <- create_latest_session_profile(
+#   player_name = test_pitcher,
+#   combined_data = marlins_combined,
+#   processed_data = all_processed_filtered,
+#   unfiltered_data = all_processed,
+#   layout_type = "option1"  # This is the default
+# )
+# 
+# 
+# 
+# # Display and save to PDF
+# test_report$display_combined()
+# 
+# # 4. Save to PDF with proper dimensions (50% taller)
+#  test_report$save_to_pdf("newt_player_report.pdf")
+
+```
+
+
+
+
+
+
+
+
+
+
+
+```{r}
+
+export_all_player_profiles <- function(combined_data, processed_data, output_dir = "player_profiles", 
+                                      filter_date = NULL, most_recent_date = NULL) {
+  # Explicitly suppress common duplicated override.aes warnings
+  suppressWarnings({
+    # Create the output directory if it doesn't exist
+    if (!dir.exists(output_dir)) {
+      dir.create(output_dir, recursive = TRUE)
+      cat("Created output directory:", output_dir, "\n")
+    }
+    
+    # Filter players to only include those with events within the date window
+    if (!is.null(filter_date)) {
+      threshold_date <- as.Date(filter_date)
+      
+      # Handle the most_recent_date parameter
+      if (!is.null(most_recent_date)) {
+        end_date <- as.Date(most_recent_date)
+        # Get players with events between threshold_date and end_date
+        eligible_players <- processed_data %>%
+          filter(as.Date(date) >= threshold_date & as.Date(date) <= end_date) %>%
+          pull(player_name) %>%
+          unique()
+        
+        cat("Found", length(eligible_players), "players with events between", 
+            format(threshold_date, "%Y-%m-%d"), "and", format(end_date, "%Y-%m-%d"), "\n")
+      } else {
+        # If no end date, use only the threshold_date (same as original)
+        eligible_players <- processed_data %>%
+          filter(as.Date(date) >= threshold_date) %>%
+          pull(player_name) %>%
+          unique()
+        
+        cat("Found", length(eligible_players), "players with events after", 
+            format(threshold_date, "%Y-%m-%d"), "\n")
+      }
+    } else {
+      # If no filter date at all, use all players
+      eligible_players <- unique(processed_data$player_name)
+      cat("No filter date provided. Using all", length(eligible_players), "players\n")
+    }
+    
+    # Loop through each eligible player
+    for (i in seq_along(eligible_players)) {
+      player_name <- eligible_players[i]
+      cat(sprintf("[%d/%d] Processing: %s\n", i, length(eligible_players), player_name))
+      
+      tryCatch({
+        # Generate the player profile with explicit layout_type
+        result <- create_latest_session_profile(
+          player_name = player_name,
+          combined_data = combined_data,
+          processed_data = processed_data,
+          unfiltered_data = all_processed,
+          layout_type = "option3"
+        )
+        
+        # Create a clean filename WITH DATE
+        clean_name <- gsub(" ", "_", player_name)
+        
+        # Add the date to the filename if available
+        if(!is.na(result$latest_date)) {
+          date_str <- format(result$latest_date, "%Y%m%d")
+          file_path <- file.path(output_dir, paste0(clean_name, "_", date_str, ".pdf"))
+        } else {
+          file_path <- file.path(output_dir, paste0(clean_name, ".pdf"))
+        }
+        
+        # Use the built-in save_to_pdf method
+        result$save_to_pdf(file_path, width = 14, height = 15)
+        
+        cat("  - Successfully saved to:", file_path, "\n")
+      }, error = function(e) {
+       
+          cat("  - Error processing", player_name, ":", e$message, "\n")
+          
+          # Create a simple error plot
+          error_plot <- ggplot() + 
+            annotate("text", x = 0.5, y = 0.5, 
+                     label = paste0("Error generating profile for ", player_name, "\n", e$message)) +
+            theme_void() +
+            theme(plot.background = element_rect(fill = "white"))
+          
+          # Save the error plot
+          clean_name <- gsub(" ", "_", player_name)
+          file_path <- file.path(output_dir, paste0(clean_name, "_ERROR.pdf"))
+          
+          pdf(file_path, width = 10, height = 6)
+          suppressWarnings({
+            print(error_plot)
+          })
+          dev.off()
+          
+          cat("  - Saved error message to:", file_path, "\n")
+        })
+    }
+  })  # Close suppressWarnings
+  cat("\nProcess complete. Files saved to:", output_dir, "\n")
+  
+  # Restore normal warning behavior
+  options(warn = 0)
+  
+  return(output_dir)
+}
+
+
+# Run the export for all Marlins players with events between two dates
+export_all_player_profiles(
+  marlins_combined, 
+  marlins_processed, 
+  output_dir = "marlins_player_profiles",
+  filter_date = "2025-03-27",
+  most_recent_date = "2025-04-05"
+)
+
+```
+
+
+
+
+
+
